@@ -65,6 +65,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
+    WeightsMapper,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
@@ -107,6 +108,16 @@ def _dsv4_block_sizes():
     return DSV4_BLOCK_SIZES
 
 
+def _get_dsv4_lora_weights_mapper() -> WeightsMapper:
+    return WeightsMapper(
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+        }
+    )
+
+
 class AscendCompressorStateCache(CompressorStateCache):
     def __init__(
         self,
@@ -114,14 +125,16 @@ class AscendCompressorStateCache(CompressorStateCache):
         dtype: torch.dtype,
         compress_ratio: int,
         block_size: int,
+        physical_block_size: int,
         prefix: str,
     ):
         super().__init__(state_dim, dtype, compress_ratio, prefix)
         self.compress_ratio = compress_ratio
         self.block_size = block_size
+        self.physical_block_size = physical_block_size
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        pads = _dsv4_block_sizes()[vllm_config.cache_config.block_size][1]
+        pads = _dsv4_block_sizes()[self.physical_block_size][1]
         page_size_padded = pads[0] if self.state_dim == 2 * 256 and self.compress_ratio == 4 else pads[1]
 
         return AscendSlidingWindowMLASpec(
@@ -150,6 +163,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         compress_ratio: int = 1,
     ):
         super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
+        self.physical_block_size = cache_config.block_size
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if get_ascend_device_type() in {AscendDeviceType.A5}:
@@ -158,7 +172,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
 
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
-        block_size = _dsv4_block_sizes()[vllm_config.cache_config.block_size][0][0]
+        block_size = _dsv4_block_sizes()[self.physical_block_size][0][0]
         return AscendMLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
@@ -461,7 +475,8 @@ class DeepseekV4MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.gate.tid2eid is not None and input_ids is None:
+        gate = getattr(self.gate, "base_layer", self.gate)
+        if gate.tid2eid is not None and input_ids is None:
             raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
 
         num_tokens, hidden_dim = hidden_states.shape
@@ -663,6 +678,7 @@ class Compressor(nn.Module):
                 compress_ratio=compress_ratio,
                 prefix=f"{prefix}.state_cache",
                 block_size=_dsv4_block_sizes()[cache_config.block_size][0][2],  # type: ignore[union-attr]
+                physical_block_size=cache_config.block_size,  # type: ignore[union-attr]
             )
         elif compress_ratio == 128:
             self.state_cache = AscendCompressorStateCache(
@@ -671,6 +687,7 @@ class Compressor(nn.Module):
                 compress_ratio=compress_ratio,
                 prefix=f"{prefix}.state_cache",
                 block_size=_dsv4_block_sizes()[cache_config.block_size][0][3],  # type: ignore[union-attr]
+                physical_block_size=cache_config.block_size,  # type: ignore[union-attr]
             )
         else:
             raise ValueError(
@@ -1244,6 +1261,9 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        # The base-model loader maps these names independently. Expose the
+        # equivalent unstacked mapping for the separate LoRA loading path.
+        self.hf_to_vllm_mapper = _get_dsv4_lora_weights_mapper()
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:

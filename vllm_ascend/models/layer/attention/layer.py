@@ -96,6 +96,7 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         self.compress_ratio = compress_ratio
         self.layer_name = prefix
         self.head_size = self.head_dim
+        self.physical_block_size = cache_config.block_size if cache_config is not None else None
         self.swa_cache_layer: DeepseekV4SWACache = extra_impl_args.get("swa_cache_layer")
 
         assert self.swa_cache_layer is not None
@@ -182,7 +183,9 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         cached_head_size = (
             (self.head_size + 128) if get_ascend_device_type() in {AscendDeviceType.A5} else self.head_size
         )
-        block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
+        if self.physical_block_size is None:
+            raise ValueError("DeepSeek V4 attention requires a cache config.")
+        block_size = DSV4_BLOCK_SIZES[self.physical_block_size][0][0]
         return AscendMLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,

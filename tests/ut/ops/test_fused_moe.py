@@ -375,8 +375,9 @@ def test_routed_experts_select_experts_validates_router_logits(monkeypatch):
     routed_experts.global_redundant_expert_num = 0
     routed_experts.n_shared_experts = 0
     routed_experts.log2phy = None
+    routed_experts.layer_id = 7
+    routed_experts._ascend_routed_experts_capturer = MagicMock()
     monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace(input_ids=None))
-    monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: None)
     monkeypatch.setattr(routed_experts_module, "get_moe_num_logical_experts", lambda *args, **kwargs: 3)
 
     result_weights, result_ids = routed_experts._select_experts(
@@ -389,6 +390,7 @@ def test_routed_experts_select_experts_validates_router_logits(monkeypatch):
     torch.testing.assert_close(result_weights, topk_weights.to(hidden_states.dtype))
     assert torch.equal(result_ids, topk_ids)
     assert routed_experts.router._select_experts.call_args.kwargs["input_ids"] is input_ids
+    routed_experts._ascend_routed_experts_capturer.capture.assert_called_once_with(layer_id=7, topk_ids=topk_ids)
 
 
 def test_hash_router_uses_explicit_input_ids(monkeypatch):

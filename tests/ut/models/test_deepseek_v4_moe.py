@@ -21,6 +21,12 @@ class _FakeGate(nn.Module):
     pass
 
 
+class _FakeGateWithLoRA(nn.Module):
+    def __init__(self, base_layer):
+        super().__init__()
+        self.base_layer = base_layer
+
+
 class _FakeMoERunner(nn.Module):
     def __init__(self, router):
         super().__init__()
@@ -113,3 +119,61 @@ def test_deepseek_v4_hash_layer_uses_upstream_hash_router(monkeypatch):
 
     with pytest.raises(ValueError, match="hash MoE routing requires input_ids"):
         moe(torch.randn(2, config.hidden_size))
+
+    moe.gate = _FakeGateWithLoRA(moe.gate)
+    moe(torch.randn(2, config.hidden_size), input_ids=input_ids)
+    assert moe.experts.input_ids is input_ids
+
+    with pytest.raises(ValueError, match="hash MoE routing requires input_ids"):
+        moe(torch.randn(2, config.hidden_size))
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "model_name"),
+    [
+        ("w1", "gate_proj"),
+        ("w2", "down_proj"),
+        ("w3", "up_proj"),
+    ],
+)
+def test_deepseek_v4_lora_maps_expert_checkpoint_names(checkpoint_name, model_name):
+    mapper = deepseek_v4_module._get_dsv4_lora_weights_mapper()
+    tensor_name = f"model.layers.0.mlp.experts.0.{checkpoint_name}.lora_A.weight"
+
+    assert mapper._map_name(tensor_name) == (f"model.layers.0.mlp.experts.0.{model_name}.lora_A.weight")
+
+
+def test_deepseek_v4_indexer_keeps_physical_block_size(monkeypatch):
+    cache = deepseek_v4_module.AscendDeepseekV4IndexerCache.__new__(deepseek_v4_module.AscendDeepseekV4IndexerCache)
+    object.__setattr__(cache, "physical_block_size", 128)
+    object.__setattr__(cache, "head_dim", 128)
+    object.__setattr__(cache, "dtype", torch.float16)
+    object.__setattr__(cache, "compress_ratio", 1)
+    object.__setattr__(cache, "cache_config", SimpleNamespace(cache_dtype="auto"))
+    monkeypatch.setattr(deepseek_v4_module, "get_ascend_device_type", lambda: None)
+
+    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=8))
+    spec = cache.get_kv_cache_spec(vllm_config)
+
+    assert spec.block_size == 128
+
+
+def test_deepseek_v4_compressor_keeps_physical_block_size(monkeypatch):
+    cache = deepseek_v4_module.AscendCompressorStateCache.__new__(deepseek_v4_module.AscendCompressorStateCache)
+    object.__setattr__(cache, "physical_block_size", 128)
+    object.__setattr__(cache, "block_size", 8)
+    object.__setattr__(cache, "state_dim", 2 * 256)
+    object.__setattr__(cache, "compress_ratio", 4)
+    object.__setattr__(cache, "dtype", torch.float32)
+    object.__setattr__(cache, "sliding_window", 1024)
+    monkeypatch.setattr(
+        deepseek_v4_module,
+        "_dsv4_block_sizes",
+        lambda: {128: [[128, 128, 8, 32], [16640, 131072]]},
+    )
+
+    vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=8))
+    spec = cache.get_kv_cache_spec(vllm_config)
+
+    assert spec.block_size == 8
+    assert spec.page_size_padded == 16640
